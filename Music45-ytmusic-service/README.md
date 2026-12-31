@@ -34,6 +34,13 @@ The frontend dev server (`Music45-modular`, `npm run dev`) uses this URL by defa
 | `YTMUSIC_TIMEOUT_MS` | `25000` | Upstream discovery request timeout |
 | `YTMUSIC_STREAM_TIMEOUT_MS` | `40000` | Stream client and decipher timeout |
 | `YTMUSIC_STREAM_HEADERS_TIMEOUT_MS` | `25000` | Timeout for the upstream audio response headers |
+| `GOOGLE_CLIENT_ID` | built-in Music45 Web client ID | Google OAuth Web client ID for account sign-in |
+| `GOOGLE_CLIENT_SECRET` | (empty) | Google OAuth Web client secret |
+| `AUTH_SECRET` | client secret | Secret for signed session/state tokens |
+| `FRONTEND_URL` | `https://music45.vercel.app` | Website URL to return to after sign-in |
+| `PUBLIC_BASE_URL` | request host | Public service URL for the OAuth callback |
+| `GOOGLE_CALLBACK_URL` | `PUBLIC_BASE_URL` + `/api/v1/ytmusic/auth/google/callback` | Full callback URL override |
+| `GOOGLE_SCOPES` | `openid email profile https://www.googleapis.com/auth/youtube.readonly` | Google OAuth scopes |
 
 ## API endpoints
 
@@ -50,8 +57,12 @@ Base: `/api/v1/ytmusic`
 | GET | `/playlist/:id` | Playlist metadata and tracklist. Returns `hasMore` and `continuation`; send `?continuation=TOKEN` for the next page. Accepts `PL...`, `VL...` and radio playlist ids (`VLRD...`) |
 | GET | `/related/:id` | Related songs for song radio |
 | GET | `/suggestions?q=QUERY` | Search suggestions |
-| GET | `/stream/:id` | YouTube Music streaming data for a song (from `IStreamingData`). Optional `?quality=auto\|high\|medium\|low\|less_low`. Returns chosen audio URL, `mimeType`, `bitrate`, `itag`, `expiresAt`, `proxyPath` and all audio `formats` |
-| GET | `/stream/:id/audio` | Range-capable audio proxy for the website player. Supports `Range`, `206`, and `?quality=`. Retries once with fresh streaming data if YouTube rejects an expired URL |
+| GET | `/stream/:id` | YouTube Music streaming data for a song (from `IStreamingData`). Optional `?quality=auto\|high\|medium\|low\|less_low`. Returns chosen audio URL, `mimeType`, `bitrate`, `itag`, `expiresAt`, `proxyPath` and all audio `formats`. Send `Authorization: Bearer <session token>` or `?token=` to stream with the signed-in account |
+| GET | `/stream/:id/audio` | Range-capable audio proxy for the website player. Supports `Range`, `206`, `?quality=` and `?token=`. Retries once with fresh streaming data if YouTube rejects an expired URL |
+| GET | `/auth/config` | Sign-in status, Google client ID and the callback URL to register |
+| GET | `/auth/google` | Start Google sign-in. Optional `?redirect=<website URL>` |
+| GET | `/auth/google/callback` | Google OAuth callback. Redirects to the website with `#auth_token=` or `#auth_error=` |
+| GET | `/auth/me` | Current account for `Authorization: Bearer <session token>` |
 
 IDs are original YouTube Music IDs: `UC...` (artist), `MPR...` (album), `VL...` (playlist), video IDs (songs).
 
@@ -68,6 +79,25 @@ IDs are original YouTube Music IDs: `UC...` (artist), `MPR...` (album), `VL...` 
 ```
 
 Error codes: `INVALID_QUERY`, `INVALID_ID`, `INVALID_TYPE`, `INVALID_FILTER`, `INVALID_QUALITY`, `NOT_FOUND`, `NOT_PLAYABLE`, `STREAM_FAILED`, `RATE_LIMITED`, `TIMEOUT`, `UPSTREAM_ERROR`, `INTERNAL_ERROR`, `NOT_FOUND` (route).
+
+## Google sign-in (account profile and streaming)
+
+Music45 shows a profile avatar and a "Switch account" sheet. The account comes from Google OAuth through this service.
+
+1. In Google Cloud Console, create or select a project.
+2. Configure the OAuth consent screen (External, Testing is enough; add your Google accounts as test users).
+3. Add the scope `https://www.googleapis.com/auth/youtube.readonly` (the default `GOOGLE_SCOPES`).
+4. Create credentials: **OAuth client ID -> Web application**.
+   - Authorized JavaScript origins: `https://music45.vercel.app`, `http://localhost:5199`, `http://127.0.0.1:5199`
+   - Authorized redirect URIs:
+     - `https://music45-y-tmusic.vercel.app/api/v1/ytmusic/auth/google/callback`
+     - `http://127.0.0.1:8787/api/v1/ytmusic/auth/google/callback`
+5. Set `GOOGLE_CLIENT_SECRET` on the service host (Vercel -> project -> Settings -> Environment Variables) and redeploy. `GOOGLE_CLIENT_ID` already defaults to the Music45 client `938151252-tbpdtg8gc62qdgqv9sds4f0vu1sk2jve.apps.googleusercontent.com` in `src/auth.js`; set it only to use a different client. `AUTH_SECRET` is optional.
+6. Check `GET /api/v1/ytmusic/auth/config`; it returns the exact `callbackUrl` to register.
+
+Flow: `/auth/google` redirects to Google. The callback exchanges the code, builds a signed session token (profile + OAuth tokens, 30 days) and redirects the browser to the website `#auth_token=<token>`. The website sends the token as `Authorization: Bearer <token>` on `/auth/me`, and as `?token=` on the audio proxy URL.
+
+Streaming with an account: when the token is present, `getStreamInfo` signs a YouTube Music session in with that account and tries the iOS client first. If the account is rejected or the song still fails, the service falls back to the anonymous clients. Tokens are refreshed with the website's Google client ID and secret. Songs that need a YouTube sign-in only work when YouTube accepts the signed-in account on this host.
 
 ## Caching
 
@@ -90,6 +120,7 @@ In-memory cache with in-flight request sharing:
 - The audio proxy caps each response at 1 MB (`YTMUSIC_PROXY_CHUNK_BYTES`) and answers with `206 Partial Content` and `Content-Range`. The browser requests the next range while it plays. This keeps long songs under Vercel's 4.5 MB function response limit.
 - `src/utils/ytmusic-normalizer.js`: converts parsed `youtubei.js` nodes into clean JSON, including search cards. Cover images use YouTube Music thumbnails only (for example `lh3.googleusercontent.com`); no `i.ytimg.com` video thumbnails are generated.
 - `src/routes/ytmusic.js`: Express routes and response format.
+- `src/auth.js` and `src/routes/auth.js`: Google OAuth routes, signed state/session tokens and request auth parsing.
 - `src/server.js`: Express app, CORS, health route, graceful shutdown.
 
 ## Tests (real API data)

@@ -1,4 +1,5 @@
 import { Innertube, Log, Platform, YTMusic } from 'youtubei.js';
+import { authConfig } from '../auth.js';
 import {
   PROVIDER,
   normalizeAlbumPage,
@@ -574,8 +575,8 @@ function buildStreamResult({ id, quality, chosen, formats, streaming, url, clien
 }
 
 /** Primary path: YouTube Music client (YTMUSIC / WEB_REMIX) with IStreamingData. */
-async function getYtMusicStreamInfo(id, quality) {
-  return withStreamClient(async (yt) => {
+async function getYtMusicStreamInfo(id, quality, authedClient = null) {
+  const task = async (yt) => {
     // Music.getInfo() returns TrackInfo with IStreamingData for the YTMUSIC client.
     // getBasicInfo with the WEB client returns formats without url/cipher, which
     // is why decipher fails with "No valid URL to decipher".
@@ -608,7 +609,8 @@ async function getYtMusicStreamInfo(id, quality) {
       throw new YTMusicError('YouTube Music did not return a playable stream URL.', 502, 'STREAM_FAILED');
     }
     return buildStreamResult({ id, quality, chosen, formats, streaming, url, client: 'YTMUSIC' });
-  });
+  };
+  return authedClient ? withTimeout(task(authedClient), STREAM_TIMEOUT_MS) : withStreamClient(task);
 }
 
 /**
@@ -616,8 +618,8 @@ async function getYtMusicStreamInfo(id, quality) {
  * player script, so streaming still works where player loading or evaluation fails
  * (for example on serverless hosts).
  */
-export async function getIosStreamInfo(id, quality) {
-  return withFallbackClient(async (yt) => {
+export async function getIosStreamInfo(id, quality, authedClient = null) {
+  const task = async (yt) => {
     const info = await yt.getBasicInfo(id, { client: 'IOS' });
     assertPlayable(info);
     const streaming = info.streaming_data;
@@ -631,16 +633,75 @@ export async function getIosStreamInfo(id, quality) {
       throw new YTMusicError('YouTube Music did not return a playable stream URL.', 502, 'STREAM_FAILED');
     }
     return buildStreamResult({ id, quality, chosen, formats, streaming, url, client: 'IOS' });
-  });
+  };
+  return authedClient ? withTimeout(task(authedClient), STREAM_TIMEOUT_MS) : withFallbackClient(task);
+}
+
+// Signed-in YouTube Music sessions, one per account. When the browser sends a
+// Google account token, the service signs a YouTube Music session in with that
+// account. YouTube then allows streams that need an account (sign-in-gated or
+// age-restricted songs). Tokens are refreshed with the website's Google client
+// credentials (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).
+const authedClients = new Map();
+const MAX_AUTHED_CLIENTS = 8;
+
+function authedClientKey(auth) {
+  const refresh = String(auth?.rt || '');
+  return `${auth?.email || auth?.sub || 'user'}:${refresh ? refresh.slice(-12) : 'nort'}`;
+}
+
+async function getAuthedClient(auth) {
+  if (!auth?.at || !auth?.rt) return null;
+  const key = authedClientKey(auth);
+  const hit = authedClients.get(key);
+  if (hit) return hit;
+  const yt = await withTimeout(Innertube.create({
+    lang: LANG,
+    location: LOCATION,
+    retrieve_player: false
+  }), STREAM_TIMEOUT_MS);
+  const tokens = {
+    access_token: auth.at,
+    refresh_token: auth.rt,
+    expiry_date: new Date(Number(auth.atExp) || Date.now()).toISOString()
+  };
+  const cfg = authConfig();
+  if (cfg.clientId && cfg.clientSecret) {
+    tokens.client = { client_id: cfg.clientId, client_secret: cfg.clientSecret };
+  }
+  await yt.session.signIn(tokens);
+  authedClients.set(key, yt);
+  while (authedClients.size > MAX_AUTHED_CLIENTS) {
+    authedClients.delete(authedClients.keys().next().value);
+  }
+  return yt;
+}
+
+function streamCacheKey(id, quality, auth) {
+  const who = auth?.email || auth?.sub || '';
+  return `stream:${id}:${quality}:${who ? `u:${who}` : 'anon'}`;
 }
 
 /** Get deciphered YouTube Music streaming data for one song. */
-export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh = false) {
+export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh = false, auth = null) {
   const id = validateStreamVideoId(idInput);
   const quality = normalizeStreamQuality(qualityInput);
-  const key = `stream:${id}:${quality}`;
+  const key = streamCacheKey(id, quality, auth);
   if (forceFresh) cache.delete(key);
   return cached(key, TTL.stream, async () => {
+    // Signed-in path first when the browser sent a Google account token.
+    if (auth?.at && auth?.rt) {
+      try {
+        const authedClient = await getAuthedClient(auth);
+        if (authedClient) {
+          const result = await getIosStreamInfo(id, quality, authedClient);
+          result.signedIn = true;
+          return result;
+        }
+      } catch (error) {
+        // Token rejected or expired. Use the anonymous clients below.
+      }
+    }
     // iOS first: its URLs have no n parameter and serve the full song. YTMUSIC URLs
     // contain n and YouTube limits unverified requests to the first 1 MB, which
     // stops playback after a few seconds. Keep YTMUSIC as a fallback.
@@ -662,12 +723,13 @@ export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh =
  * Open the upstream audio response for proxying. Retries once with fresh streaming
  * data when YouTube rejects an expired or stale URL. Supports HTTP Range requests.
  */
-export async function openAudioStream(idInput, { range = '', quality = 'auto', signal } = {}) {
+export async function openAudioStream(idInput, { range = '', quality = 'auto', signal, auth = null } = {}) {
   const id = validateStreamVideoId(idInput);
   const wantedQuality = normalizeStreamQuality(quality);
+  const cacheKey = streamCacheKey(id, wantedQuality, auth);
   let lastStatus = 0;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const info = await getStreamInfo(id, wantedQuality, attempt > 0);
+    const info = await getStreamInfo(id, wantedQuality, attempt > 0, auth);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('YouTube stream request timed out.')), STREAM_HEADERS_TIMEOUT_MS);
     let onAbort = null;
@@ -692,7 +754,7 @@ export async function openAudioStream(idInput, { range = '', quality = 'auto', s
       lastStatus = upstream.status;
       try { await upstream.body?.cancel(); } catch (_) {}
       if (attempt === 0 && (upstream.status === 403 || upstream.status === 410)) {
-        cache.delete(`stream:${id}:${wantedQuality}`);
+        cache.delete(cacheKey);
         continue;
       }
       throw new YTMusicError(`YouTube stream request failed (${upstream.status}).`, 502, 'STREAM_FAILED');

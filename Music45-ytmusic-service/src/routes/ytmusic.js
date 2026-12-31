@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { authFromRequest } from '../auth.js';
 import {
   YTMusicError,
   getAlbum,
@@ -72,9 +73,13 @@ router.get('/related/:id', handle((req) => getRelated(req.params.id)));
 router.get('/suggestions', handle((req) => getSuggestions(req.query.q)));
 
 // YouTube Music streaming data for one song: selected audio URL, format list and expiry.
+// A signed-in account token (Authorization: Bearer or ?token=) is used first, so
+// songs that need a YouTube sign-in can stream.
 router.get('/stream/:id', handle((req) => getStreamInfo(
   req.params.id,
-  typeof req.query.quality === 'string' ? req.query.quality : 'auto'
+  typeof req.query.quality === 'string' ? req.query.quality : 'auto',
+  false,
+  authFromRequest(req)
 )));
 
 // Audio proxy with HTTP Range support. The browser never sees IP-bound googlevideo URLs.
@@ -102,7 +107,8 @@ router.get('/stream/:id/audio', async (req, res) => {
     const result = await openAudioStream(req.params.id, {
       range,
       quality: typeof req.query.quality === 'string' ? req.query.quality : 'auto',
-      signal: abort.signal
+      signal: abort.signal,
+      auth: authFromRequest(req)
     });
     cleanup = result.cleanup;
     const { upstream, info } = result;

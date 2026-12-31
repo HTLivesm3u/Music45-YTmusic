@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import authRouter from './routes/auth.js';
 import ytmusicRouter from './routes/ytmusic.js';
 
 const PORT = Number(process.env.PORT) || 8787;
@@ -23,6 +24,9 @@ const allowAllOrigins = configuredOrigins.includes('*');
 
 const app = express();
 app.disable('x-powered-by');
+// Cloud hosts (Vercel) terminate TLS on a proxy. Trust X-Forwarded-* so the OAuth
+// callback URL uses the public https origin.
+app.set('trust proxy', 1);
 
 app.use(cors({
   origin(origin, callback) {
@@ -42,6 +46,7 @@ app.get('/health', (req, res) => {
   res.json({ success: true, service: 'music45-ytmusic-service', provider: 'youtube_music' });
 });
 
+app.use('/api/v1/ytmusic/auth', authRouter);
 app.use('/api/v1/ytmusic', ytmusicRouter);
 
 app.use((req, res) => {
