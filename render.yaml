@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: music45-ytmusic
+    runtime: node
+    plan: free
+    rootDir: .
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: YTMUSIC_LOCATION
+        value: IN
+      - key: YTMUSIC_LANG
+        value: en
+      - key: CORS_ORIGIN
+        value: https://music45.vercel.app
