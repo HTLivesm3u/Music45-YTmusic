@@ -42,11 +42,12 @@ const TTL = {
 };
 
 export class YTMusicError extends Error {
-  constructor(message, status = 502, code = 'UPSTREAM_ERROR') {
+  constructor(message, status = 502, code = 'UPSTREAM_ERROR', detail = null) {
     super(message);
     this.name = 'YTMusicError';
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -85,7 +86,10 @@ export function mapError(error) {
   if (/rate|quota|429|too many requests/i.test(message)) {
     return new YTMusicError('YouTube Music rate limit reached. Try again later.', 429, 'RATE_LIMITED');
   }
-  return new YTMusicError('Unable to fetch data from YouTube Music.', 502, 'UPSTREAM_ERROR');
+  if (/player|decipher|evaluation|player script/i.test(message)) {
+    return new YTMusicError('Could not decipher the YouTube Music stream URL.', 502, 'STREAM_FAILED', message || null);
+  }
+  return new YTMusicError('Unable to fetch data from YouTube Music.', 502, 'UPSTREAM_ERROR', message || null);
 }
 
 // Reusable discovery session. Created once and shared by every request.
@@ -393,12 +397,61 @@ export function getSuggestions(queryInput) {
 // player, so streaming uses a second lazy client with the default player enabled.
 let streamClient = null;
 let streamClientPromise = null;
+// No-player fallback client. The iOS client returns direct audio URLs, so it works
+// on hosts where the YouTube player script cannot be loaded or evaluated.
+let fallbackClient = null;
+let fallbackClientPromise = null;
 
 async function createStreamClient() {
   return withTimeout(Innertube.create({
     lang: LANG,
     location: LOCATION
   }), STREAM_TIMEOUT_MS);
+}
+
+async function createFallbackClient() {
+  return withTimeout(Innertube.create({
+    lang: LANG,
+    location: LOCATION,
+    retrieve_player: false
+  }), STREAM_TIMEOUT_MS);
+}
+
+async function getFallbackClient(forceNew = false) {
+  if (forceNew) {
+    fallbackClient = null;
+    fallbackClientPromise = null;
+  }
+  if (fallbackClient) return fallbackClient;
+  if (!fallbackClientPromise) {
+    fallbackClientPromise = createFallbackClient()
+      .then((instance) => {
+        fallbackClient = instance;
+        return instance;
+      })
+      .catch((error) => {
+        fallbackClientPromise = null;
+        fallbackClient = null;
+        throw error;
+      });
+  }
+  return fallbackClientPromise;
+}
+
+async function withFallbackClient(task) {
+  let lastError;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const yt = await getFallbackClient(attempt > 0);
+      return await withTimeout(task(yt), STREAM_TIMEOUT_MS);
+    } catch (error) {
+      lastError = error;
+      const canRetry = attempt + 1 < MAX_ATTEMPTS && looksLikeRetryableError(error);
+      if (!canRetry) throw error;
+      await delay(250 + Math.round(Math.random() * 250));
+    }
+  }
+  throw lastError;
 }
 
 async function getStreamClient(forceNew = false) {
@@ -484,15 +537,46 @@ function assertPlayable(info) {
   throw new YTMusicError('This song is not playable on YouTube Music.', 404, 'NOT_PLAYABLE');
 }
 
-/** Get deciphered YouTube Music streaming data for one song. */
-export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh = false) {
-  const id = validateStreamVideoId(idInput);
-  const quality = normalizeStreamQuality(qualityInput);
-  const key = `stream:${id}:${quality}`;
-  if (forceFresh) cache.delete(key);
-  return cached(key, TTL.stream, () => withStreamClient(async (yt) => {
-    // Use the YouTube Music client API only: Music.getInfo() returns TrackInfo
-    // (a YTMusic track) with IStreamingData for the YTMUSIC (WEB_REMIX) client.
+function collectAudioFormats(streaming) {
+  return [
+    ...(Array.isArray(streaming.adaptive_formats) ? streaming.adaptive_formats : []),
+    ...(Array.isArray(streaming.formats) ? streaming.formats : [])
+  ];
+}
+
+function buildStreamResult({ id, quality, chosen, formats, streaming, url, client }) {
+  const expires = streaming.expires instanceof Date ? streaming.expires.toISOString() : null;
+  return {
+    provider: PROVIDER,
+    source: 'youtube_music',
+    client,
+    id,
+    quality,
+    itag: chosen.itag,
+    mimeType: chosen.mime_type || null,
+    bitrate: chosen.bitrate || null,
+    audioQuality: chosen.audio_quality || null,
+    contentLength: chosen.content_length || null,
+    durationMs: chosen.approx_duration_ms || null,
+    expiresAt: expires,
+    url,
+    proxyPath: `/api/v1/ytmusic/stream/${encodeURIComponent(id)}/audio?quality=${encodeURIComponent(quality)}`,
+    formats: formats
+      .filter((format) => format.has_audio && !format.has_video && !format.has_text)
+      .map((format) => ({
+        itag: format.itag,
+        mimeType: format.mime_type || null,
+        bitrate: format.bitrate || null,
+        audioQuality: format.audio_quality || null,
+        contentLength: format.content_length || null
+      }))
+  };
+}
+
+/** Primary path: YouTube Music client (YTMUSIC / WEB_REMIX) with IStreamingData. */
+async function getYtMusicStreamInfo(id, quality) {
+  return withStreamClient(async (yt) => {
+    // Music.getInfo() returns TrackInfo with IStreamingData for the YTMUSIC client.
     // getBasicInfo with the WEB client returns formats without url/cipher, which
     // is why decipher fails with "No valid URL to decipher".
     let info;
@@ -507,8 +591,8 @@ export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh =
       throw error;
     }
     let streaming = info.streaming_data;
-    // Some clients answer the watch endpoint without streaming data. The YTMusic
-    // basic info call uses the same WEB_REMIX client and returns IStreamingData.
+    // Some responses have no streaming data. The YTMusic basic info call uses the
+    // same WEB_REMIX client and returns IStreamingData.
     if (!streaming) {
       info = await yt.getBasicInfo(id, { client: 'YTMUSIC' });
       assertPlayable(info);
@@ -517,41 +601,61 @@ export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh =
     if (!streaming) {
       throw new YTMusicError('YouTube Music did not return streaming data.', 404, 'NOT_PLAYABLE');
     }
-    const formats = [
-      ...(Array.isArray(streaming.adaptive_formats) ? streaming.adaptive_formats : []),
-      ...(Array.isArray(streaming.formats) ? streaming.formats : [])
-    ];
+    const formats = collectAudioFormats(streaming);
     const chosen = pickAudioFormat(formats, quality);
-    const url = await chosen.decipher(yt.session.player);
+    const url = chosen.url || await chosen.decipher(yt.session.player);
     if (!url) {
       throw new YTMusicError('YouTube Music did not return a playable stream URL.', 502, 'STREAM_FAILED');
     }
-    const expires = streaming.expires instanceof Date ? streaming.expires.toISOString() : null;
-    return {
-      provider: PROVIDER,
-      source: 'youtube_music',
-      id,
-      quality,
-      itag: chosen.itag,
-      mimeType: chosen.mime_type || null,
-      bitrate: chosen.bitrate || null,
-      audioQuality: chosen.audio_quality || null,
-      contentLength: chosen.content_length || null,
-      durationMs: chosen.approx_duration_ms || null,
-      expiresAt: expires,
-      url,
-      proxyPath: `/api/v1/ytmusic/stream/${encodeURIComponent(id)}/audio?quality=${encodeURIComponent(quality)}`,
-      formats: formats
-        .filter((format) => format.has_audio && !format.has_video && !format.has_text)
-        .map((format) => ({
-          itag: format.itag,
-          mimeType: format.mime_type || null,
-          bitrate: format.bitrate || null,
-          audioQuality: format.audio_quality || null,
-          contentLength: format.content_length || null
-        }))
-    };
-  }));
+    return buildStreamResult({ id, quality, chosen, formats, streaming, url, client: 'YTMUSIC' });
+  });
+}
+
+/**
+ * Fallback path: iOS InnerTube client. It returns direct audio URLs that need no
+ * player script, so streaming still works where player loading or evaluation fails
+ * (for example on serverless hosts).
+ */
+export async function getIosStreamInfo(id, quality) {
+  return withFallbackClient(async (yt) => {
+    const info = await yt.getBasicInfo(id, { client: 'IOS' });
+    assertPlayable(info);
+    const streaming = info.streaming_data;
+    if (!streaming) {
+      throw new YTMusicError('YouTube Music did not return streaming data.', 404, 'NOT_PLAYABLE');
+    }
+    const formats = collectAudioFormats(streaming);
+    const chosen = pickAudioFormat(formats, quality);
+    const url = chosen.url;
+    if (!url) {
+      throw new YTMusicError('YouTube Music did not return a playable stream URL.', 502, 'STREAM_FAILED');
+    }
+    return buildStreamResult({ id, quality, chosen, formats, streaming, url, client: 'IOS' });
+  });
+}
+
+/** Get deciphered YouTube Music streaming data for one song. */
+export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh = false) {
+  const id = validateStreamVideoId(idInput);
+  const quality = normalizeStreamQuality(qualityInput);
+  const key = `stream:${id}:${quality}`;
+  if (forceFresh) cache.delete(key);
+  return cached(key, TTL.stream, async () => {
+    // iOS first: its URLs have no n parameter and serve the full song. YTMUSIC URLs
+    // contain n and YouTube limits unverified requests to the first 1 MB, which
+    // stops playback after a few seconds. Keep YTMUSIC as a fallback.
+    let primaryError = null;
+    try {
+      return await getIosStreamInfo(id, quality);
+    } catch (error) {
+      primaryError = error;
+    }
+    try {
+      return await getYtMusicStreamInfo(id, quality);
+    } catch (error) {
+      throw mapError(primaryError || error);
+    }
+  });
 }
 
 /**
@@ -629,5 +733,6 @@ export function clearCache() {
   cache.clear();
   inFlight.clear();
 }
+
 
 export const cacheTtl = TTL;

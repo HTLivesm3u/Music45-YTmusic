@@ -30,12 +30,15 @@ function sendError(res, error) {
     console.error('[ytmusic] upstream error:', error.code, error.message);
   }
   const mapped = mapError(error);
-  return res.status(mapped.status).json({
+  const body = {
     success: false,
     provider: 'youtube_music',
     code: mapped.code,
     message: mapped.message
-  });
+  };
+  // Safe upstream detail for 5xx errors. It helps diagnose host-specific failures.
+  if (mapped.status >= 500 && mapped.detail) body.detail = mapped.detail;
+  return res.status(mapped.status).json(body);
 }
 
 const handle = (fn) => async (req, res) => {
@@ -75,14 +78,29 @@ router.get('/stream/:id', handle((req) => getStreamInfo(
 )));
 
 // Audio proxy with HTTP Range support. The browser never sees IP-bound googlevideo URLs.
+// Chunks are capped so serverless hosts with a response size limit (Vercel: 4.5 MB)
+// can still serve long songs: the browser asks for the next range as it plays.
+// Google video rejects ranges larger than about 1 MB with 403, so keep 1 MB.
+const MAX_CHUNK_BYTES = Number(process.env.YTMUSIC_PROXY_CHUNK_BYTES) || 1000000;
+
+function limitRange(header) {
+  const match = /^bytes=(\d+)-(\d*)$/i.exec(String(header || '').trim());
+  const start = match ? Number(match[1]) : 0;
+  const requestedEnd = match && match[2] ? Number(match[2]) : start + MAX_CHUNK_BYTES - 1;
+  const end = Math.min(requestedEnd, start + MAX_CHUNK_BYTES - 1);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return `bytes=0-${MAX_CHUNK_BYTES - 1}`;
+  return `bytes=${start}-${end}`;
+}
+
 router.get('/stream/:id/audio', async (req, res) => {
   const abort = new AbortController();
   let cleanup = null;
   const stop = () => { if (cleanup) cleanup(); };
   res.on('close', stop);
   try {
+    const range = req.method === 'HEAD' ? '' : limitRange(typeof req.headers.range === 'string' ? req.headers.range : '');
     const result = await openAudioStream(req.params.id, {
-      range: typeof req.headers.range === 'string' ? req.headers.range : '',
+      range,
       quality: typeof req.query.quality === 'string' ? req.query.quality : 'auto',
       signal: abort.signal
     });
