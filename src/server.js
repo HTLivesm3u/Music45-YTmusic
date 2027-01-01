@@ -4,7 +4,7 @@ import authRouter from './routes/auth.js';
 import ytmusicRouter from './routes/ytmusic.js';
 
 const PORT = Number(process.env.PORT) || 8787;
-const HOST = '0.0.0.0';
+const HOST = process.env.HOST || '127.0.0.1';
 
 const DEFAULT_ORIGINS = [
   'https://music45.vercel.app',
