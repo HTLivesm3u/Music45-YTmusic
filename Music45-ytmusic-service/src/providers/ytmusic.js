@@ -666,6 +666,150 @@ export async function getVisionOsStreamInfo(id, quality, authedClient = null) {
   return authedClient ? withTimeout(task(authedClient), STREAM_TIMEOUT_MS) : withFallbackClient(task);
 }
 
+// Raw InnerTube player clients used when youtubei.js player requests get a bot
+// check or HTTP 403 from the host IP. The ANDROID app version below is the one
+// the VideoYouTube/Kodi plugin and Mornye sources use; it gives plain audio URLs
+// without a PoToken. The host youtubei.googleapis.com is the one the mobile apps
+// use and can answer when www.youtube.com refuses a flagged IP.
+const RAW_PLAYER_CLIENTS = [
+  {
+    name: 'ANDROID_20.10.38',
+    headerName: '3',
+    params: '2AMB',
+    ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+    client: {
+      clientName: 'ANDROID',
+      clientVersion: '20.10.38',
+      androidSdkVersion: 32,
+      osName: 'Android',
+      osVersion: '15'
+    }
+  },
+  {
+    name: 'IOS_20.20.7',
+    headerName: '5',
+    params: '2AMB',
+    ua: 'com.google.ios.youtube/20.20.7 (iPhone16,2; U; CPU iOS 18_5_0 like Mac OS X;)',
+    client: {
+      clientName: 'IOS',
+      clientVersion: '20.20.7',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.5.0.22F76'
+    }
+  }
+];
+
+const RAW_PLAYER_HOSTS = [
+  'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+  'https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false'
+];
+
+function rawFormatToPlayable(format) {
+  const mime = String(format.mimeType || '');
+  return {
+    itag: Number(format.itag),
+    mime_type: mime,
+    bitrate: Number(format.averageBitrate || format.bitrate || 0),
+    audio_quality: format.audioQuality || null,
+    content_length: format.contentLength ? Number(format.contentLength) : null,
+    approx_duration_ms: format.approxDurationMs ? Number(format.approxDurationMs) : null,
+    url: format.url,
+    has_audio: mime.startsWith('audio/'),
+    has_video: mime.startsWith('video/'),
+    has_text: false
+  };
+}
+
+async function requestRawPlayer(videoId, client, host) {
+  const body = {
+    videoId,
+    contentCheckOk: true,
+    racyCheckOk: true,
+    playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
+    context: {
+      client: { ...client.client, hl: LANG, gl: LOCATION, userAgent: client.ua },
+      user: { lockedSafetyMode: false },
+      request: { useSsl: true }
+    }
+  };
+  if (client.params) body.params = client.params;
+  const res = await fetch(host, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': client.ua,
+      Origin: 'https://www.youtube.com',
+      'X-YouTube-Client-Name': client.headerName,
+      'X-YouTube-Client-Version': client.client.clientVersion
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(STREAM_TIMEOUT_MS)
+  });
+  if (!res.ok) {
+    const error = new Error(`HTTP ${res.status}`);
+    try { await res.body?.cancel(); } catch (_) {}
+    throw error;
+  }
+  return res.json();
+}
+
+/**
+ * Raw InnerTube player fallback: tries old app clients on both YouTube hosts.
+ * Returns plain audio URLs, so it needs no player script or decipher step.
+ */
+export async function getRawStreamInfo(id, quality) {
+  let lastError = null;
+  for (const host of RAW_PLAYER_HOSTS) {
+    for (const client of RAW_PLAYER_CLIENTS) {
+      let data;
+      try {
+        data = await requestRawPlayer(id, client, host);
+      } catch (error) {
+        lastError = new YTMusicError(
+          `YouTube Music request failed (${error?.message || 'unknown'}).`,
+          502,
+          'STREAM_FAILED',
+          `${client.name}: ${error?.message || 'unknown'}`
+        );
+        continue;
+      }
+      const status = data?.playabilityStatus?.status;
+      if (status && status !== 'OK') {
+        const reason = String(data.playabilityStatus?.reason || status);
+        lastError = new YTMusicError(
+          'This song is not playable on YouTube Music.',
+          404,
+          'NOT_PLAYABLE',
+          `${client.name}: ${status}: ${reason}`
+        );
+        continue;
+      }
+      const streaming = data?.streamingData;
+      const formats = (Array.isArray(streaming?.adaptiveFormats) ? streaming.adaptiveFormats : [])
+        .filter((format) => format?.url && String(format.mimeType || '').startsWith('audio/'))
+        .map(rawFormatToPlayable);
+      if (!formats.length) {
+        lastError = new YTMusicError(
+          'YouTube Music did not return streaming data.',
+          404,
+          'NOT_PLAYABLE',
+          `${client.name}: no audio formats`
+        );
+        continue;
+      }
+      const chosen = pickAudioFormat(formats, quality);
+      const expiresIn = Number(streaming?.expiresInSeconds);
+      const streamingMeta = {
+        expires: expiresIn > 0 ? new Date(Date.now() + expiresIn * 1000) : null
+      };
+      return buildStreamResult({ id, quality, chosen, formats, streaming: streamingMeta, url: chosen.url, client: client.name });
+    }
+  }
+  throw lastError || new YTMusicError('YouTube Music did not return streaming data.', 404, 'NOT_PLAYABLE');
+}
+
 /**
  * YouTube TV (TVHTML5_SIMPLY) client. Per the youtubei.js docs, OAuth sign-in now
  * works only with the TV InnerTube client. This is the signed-in streaming path
@@ -758,6 +902,16 @@ export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh =
     } catch (error) {
       primaryError = error;
     }
+    // Raw app client next: it gives plain audio URLs and often passes where the
+    // youtubei.js clients get a bot check or HTTP 403 on a flagged server IP.
+    let rawError = null;
+    try {
+      const result = await getRawStreamInfo(id, quality);
+      if (auth?.at || auth?.rt) result.signedIn = false;
+      return result;
+    } catch (error) {
+      rawError = error;
+    }
     // Signed-in path when the browser sent a Google account token.
     let authedError = null;
     if (auth?.at && auth?.rt) {
@@ -803,6 +957,9 @@ export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh =
       const reasons = [];
       if (primaryError?.detail || primaryError?.message) {
         reasons.push(`visionos: ${primaryError.detail || primaryError.message}`);
+      }
+      if (rawError) {
+        reasons.push(`raw: ${rawError.detail || rawError.message || 'unknown'}`);
       }
       if (authedError) {
         reasons.push(`signed-in: ${authedError.detail || authedError.message || 'unknown'}`);
