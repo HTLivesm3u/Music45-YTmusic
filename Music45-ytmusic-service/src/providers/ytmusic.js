@@ -642,6 +642,31 @@ export async function getIosStreamInfo(id, quality, authedClient = null) {
 }
 
 /**
+ * visionOS InnerTube client. It returns direct audio URLs (no cipher, no player
+ * script) and does not need a PoToken for audio formats. This is the first
+ * streaming path because it works from datacenter IPs where the iOS client gets
+ * "Sign in to confirm you're not a bot".
+ */
+export async function getVisionOsStreamInfo(id, quality, authedClient = null) {
+  const task = async (yt) => {
+    const info = await yt.getBasicInfo(id, { client: 'VISIONOS' });
+    assertPlayable(info);
+    const streaming = info.streaming_data;
+    if (!streaming) {
+      throw new YTMusicError('YouTube Music did not return streaming data.', 404, 'NOT_PLAYABLE');
+    }
+    const formats = collectAudioFormats(streaming);
+    const chosen = pickAudioFormat(formats, quality);
+    const url = chosen.url;
+    if (!url) {
+      throw new YTMusicError('YouTube Music did not return a playable stream URL.', 502, 'STREAM_FAILED');
+    }
+    return buildStreamResult({ id, quality, chosen, formats, streaming, url, client: 'VISIONOS' });
+  };
+  return authedClient ? withTimeout(task(authedClient), STREAM_TIMEOUT_MS) : withFallbackClient(task);
+}
+
+/**
  * YouTube TV (TVHTML5_SIMPLY) client. Per the youtubei.js docs, OAuth sign-in now
  * works only with the TV InnerTube client. This is the signed-in streaming path
  * for songs that need a YouTube account (for example on datacenter IPs where
@@ -722,7 +747,18 @@ export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh =
   const key = streamCacheKey(id, quality, auth);
   if (forceFresh) cache.delete(key);
   return cached(key, TTL.stream, async () => {
-    // Signed-in path first when the browser sent a Google account token.
+    // visionOS first: it returns plain audio URLs and no PoToken, so it works
+    // from datacenter IPs where the iOS client gets a bot check. It uses an
+    // anonymous session, so an OAuth token cannot cause a 403 here.
+    let primaryError = null;
+    try {
+      const result = await getVisionOsStreamInfo(id, quality);
+      if (auth?.at || auth?.rt) result.signedIn = false;
+      return result;
+    } catch (error) {
+      primaryError = error;
+    }
+    // Signed-in path when the browser sent a Google account token.
     let authedError = null;
     if (auth?.at && auth?.rt) {
       try {
@@ -750,26 +786,31 @@ export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh =
         authedError = error;
       }
     }
-    // iOS first: its URLs have no n parameter and serve the full song. YTMUSIC URLs
+    // iOS next: its URLs have no n parameter and serve the full song. YTMUSIC URLs
     // contain n and YouTube limits unverified requests to the first 1 MB, which
     // stops playback after a few seconds. Keep YTMUSIC as a fallback.
-    let primaryError = null;
     try {
       const result = await getIosStreamInfo(id, quality);
       if (authedError) result.signedIn = false;
       return result;
     } catch (error) {
-      primaryError = error;
+      primaryError = primaryError || error;
     }
     try {
       return await getYtMusicStreamInfo(id, quality);
     } catch (error) {
       const finalError = mapError(primaryError || error);
+      const reasons = [];
+      if (primaryError?.detail || primaryError?.message) {
+        reasons.push(`visionos: ${primaryError.detail || primaryError.message}`);
+      }
       if (authedError) {
-        const signedInReason = authedError.detail || authedError.message || 'unknown';
+        reasons.push(`signed-in: ${authedError.detail || authedError.message || 'unknown'}`);
+      }
+      if (reasons.length) {
         finalError.detail = finalError.detail
-          ? `${finalError.detail} | signed-in: ${signedInReason}`
-          : `signed-in: ${signedInReason}`;
+          ? `${finalError.detail} | ${reasons.join(' | ')}`
+          : reasons.join(' | ');
       }
       throw finalError;
     }
