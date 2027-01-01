@@ -78,7 +78,7 @@ IDs are original YouTube Music IDs: `UC...` (artist), `MPR...` (album), `VL...` 
 { "success": false, "provider": "youtube_music", "code": "UPSTREAM_ERROR", "message": "Unable to fetch data from YouTube Music." }
 ```
 
-Error codes: `INVALID_QUERY`, `INVALID_ID`, `INVALID_TYPE`, `INVALID_FILTER`, `INVALID_QUALITY`, `NOT_FOUND`, `NOT_PLAYABLE`, `STREAM_FAILED`, `RATE_LIMITED`, `TIMEOUT`, `UPSTREAM_ERROR`, `INTERNAL_ERROR`, `NOT_FOUND` (route).
+Error codes: `INVALID_QUERY`, `INVALID_ID`, `INVALID_TYPE`, `INVALID_FILTER`, `INVALID_QUALITY`, `NOT_FOUND`, `NOT_PLAYABLE`, `STREAM_FAILED`, `RATE_LIMITED`, `TIMEOUT`, `UPSTREAM_ERROR`, `INTERNAL_ERROR`, `NOT_FOUND` (route). Error responses can include `detail` with the upstream reason (for example the YouTube playability reason or the signed-in failure).
 
 ## Google sign-in (account profile and streaming)
 
@@ -97,7 +97,7 @@ Music45 shows a profile avatar and a "Switch account" sheet. The account comes f
 
 Flow: `/auth/google` redirects to Google. The callback exchanges the code, builds a signed session token (profile + OAuth tokens, 30 days) and redirects the browser to the website `#auth_token=<token>`. The website sends the token as `Authorization: Bearer <token>` on `/auth/me`, and as `?token=` on the audio proxy URL.
 
-Streaming with an account: when the token is present, `getStreamInfo` signs a YouTube Music session in with that account and tries the iOS client first. If the account is rejected or the song still fails, the service falls back to the anonymous clients. Tokens are refreshed with the website's Google client ID and secret. Songs that need a YouTube sign-in only work when YouTube accepts the signed-in account on this host.
+Streaming with an account: when the token is present, `getStreamInfo` signs a YouTube Music session in with that account. Per the youtubei.js documentation, OAuth sign-in works only with the TV InnerTube client, so the signed-in path tries `TVHTML5_SIMPLY` first (it deciphers the audio URL with the session player), then iOS and YTMUSIC. If the account is rejected or the song still fails, the service falls back to the anonymous clients. Tokens are refreshed with the website's Google client ID and secret. Songs that need a YouTube sign-in only work when YouTube accepts the signed-in account on this host. Error responses include a `detail` field with the YouTube playability reason and, when a token was sent, the signed-in failure reason.
 
 ## Caching
 

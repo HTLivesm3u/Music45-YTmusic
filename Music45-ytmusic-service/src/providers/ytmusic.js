@@ -532,10 +532,14 @@ function assertPlayable(info) {
   const status = info?.playability_status?.status;
   if (!status || status === 'OK') return;
   const reason = String(info.playability_status?.reason || status);
-  if (/age|sign in|login|member|private|premium/i.test(reason)) {
-    throw new YTMusicError('This song needs a YouTube sign-in and cannot be streamed.', 403, 'NOT_PLAYABLE');
+  // Keep the YouTube reason as detail so a failed stream can be diagnosed.
+  if (status === 'ERROR' && /not found|unavailable|removed/i.test(reason)) {
+    throw new YTMusicError('This song is not playable on YouTube Music.', 404, 'NOT_PLAYABLE', `${status}: ${reason}`);
   }
-  throw new YTMusicError('This song is not playable on YouTube Music.', 404, 'NOT_PLAYABLE');
+  if (/age|sign in|login|member|private|premium|bot/i.test(reason)) {
+    throw new YTMusicError('This song needs a YouTube sign-in and cannot be streamed.', 403, 'NOT_PLAYABLE', `${status}: ${reason}`);
+  }
+  throw new YTMusicError('This song is not playable on YouTube Music.', 404, 'NOT_PLAYABLE', `${status}: ${reason}`);
 }
 
 function collectAudioFormats(streaming) {
@@ -637,6 +641,35 @@ export async function getIosStreamInfo(id, quality, authedClient = null) {
   return authedClient ? withTimeout(task(authedClient), STREAM_TIMEOUT_MS) : withFallbackClient(task);
 }
 
+/**
+ * YouTube TV (TVHTML5_SIMPLY) client. Per the youtubei.js docs, OAuth sign-in now
+ * works only with the TV InnerTube client. This is the signed-in streaming path
+ * for songs that need a YouTube account (for example on datacenter IPs where
+ * YouTube asks anonymous clients to sign in). TV formats use a cipher, so the
+ * URL is deciphered with the session player.
+ */
+export async function getTvStreamInfo(id, quality, authedClient = null) {
+  const task = async (yt) => {
+    const info = await yt.getBasicInfo(id, { client: 'TV_SIMPLY' });
+    assertPlayable(info);
+    const streaming = info.streaming_data;
+    if (!streaming) {
+      throw new YTMusicError('YouTube Music did not return streaming data.', 404, 'NOT_PLAYABLE');
+    }
+    const formats = collectAudioFormats(streaming);
+    const chosen = pickAudioFormat(formats, quality);
+    let url = chosen.url;
+    if (!url && (chosen.signature_cipher || chosen.cipher)) {
+      url = await chosen.decipher(yt.session.player);
+    }
+    if (!url) {
+      throw new YTMusicError('YouTube Music did not return a playable stream URL.', 502, 'STREAM_FAILED');
+    }
+    return buildStreamResult({ id, quality, chosen, formats, streaming, url, client: 'TV_SIMPLY' });
+  };
+  return authedClient ? withTimeout(task(authedClient), STREAM_TIMEOUT_MS) : withStreamClient(task);
+}
+
 // Signed-in YouTube Music sessions, one per account. When the browser sends a
 // Google account token, the service signs a YouTube Music session in with that
 // account. YouTube then allows streams that need an account (sign-in-gated or
@@ -655,10 +688,10 @@ async function getAuthedClient(auth) {
   const key = authedClientKey(auth);
   const hit = authedClients.get(key);
   if (hit) return hit;
+  // retrieve_player stays on: TV formats use a cipher and need the player script.
   const yt = await withTimeout(Innertube.create({
     lang: LANG,
-    location: LOCATION,
-    retrieve_player: false
+    location: LOCATION
   }), STREAM_TIMEOUT_MS);
   const tokens = {
     access_token: auth.at,
@@ -690,16 +723,31 @@ export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh =
   if (forceFresh) cache.delete(key);
   return cached(key, TTL.stream, async () => {
     // Signed-in path first when the browser sent a Google account token.
+    let authedError = null;
     if (auth?.at && auth?.rt) {
       try {
         const authedClient = await getAuthedClient(auth);
         if (authedClient) {
-          const result = await getIosStreamInfo(id, quality, authedClient);
-          result.signedIn = true;
-          return result;
+          // OAuth is accepted by the TV client. Try TV first, then the other
+          // clients in case YouTube accepts the token there too.
+          const signedInAttempts = [
+            () => getTvStreamInfo(id, quality, authedClient),
+            () => getIosStreamInfo(id, quality, authedClient),
+            () => getYtMusicStreamInfo(id, quality, authedClient)
+          ];
+          for (const attempt of signedInAttempts) {
+            try {
+              const result = await attempt();
+              result.signedIn = true;
+              return result;
+            } catch (error) {
+              authedError = error;
+            }
+          }
         }
       } catch (error) {
         // Token rejected or expired. Use the anonymous clients below.
+        authedError = error;
       }
     }
     // iOS first: its URLs have no n parameter and serve the full song. YTMUSIC URLs
@@ -707,14 +755,23 @@ export async function getStreamInfo(idInput, qualityInput = 'auto', forceFresh =
     // stops playback after a few seconds. Keep YTMUSIC as a fallback.
     let primaryError = null;
     try {
-      return await getIosStreamInfo(id, quality);
+      const result = await getIosStreamInfo(id, quality);
+      if (authedError) result.signedIn = false;
+      return result;
     } catch (error) {
       primaryError = error;
     }
     try {
       return await getYtMusicStreamInfo(id, quality);
     } catch (error) {
-      throw mapError(primaryError || error);
+      const finalError = mapError(primaryError || error);
+      if (authedError) {
+        const signedInReason = authedError.detail || authedError.message || 'unknown';
+        finalError.detail = finalError.detail
+          ? `${finalError.detail} | signed-in: ${signedInReason}`
+          : `signed-in: ${signedInReason}`;
+      }
+      throw finalError;
     }
   });
 }

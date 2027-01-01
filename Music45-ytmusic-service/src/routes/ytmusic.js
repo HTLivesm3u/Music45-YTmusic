@@ -37,8 +37,9 @@ function sendError(res, error) {
     code: mapped.code,
     message: mapped.message
   };
-  // Safe upstream detail for 5xx errors. It helps diagnose host-specific failures.
-  if (mapped.status >= 500 && mapped.detail) body.detail = mapped.detail;
+  // Safe upstream detail (YouTube playability reason or error text). It helps
+  // diagnose host-specific failures such as a sign-in or bot check.
+  if (mapped.detail) body.detail = mapped.detail;
   return res.status(mapped.status).json(body);
 }
 
